@@ -17,8 +17,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from kkvrm.bones import REQUIRED, match_humanoid
-from kkvrm.blender_physics import apply_physics, inventory
-from kkvrm.blender_project import environment, environment_identity, load_prepared, read_project, save_prepared, usable_cache
+from kkvrm.blender_physics import apply_physics, inventory, material_info, material_kind
+from kkvrm.blender_project import (environment, environment_identity, kkbp_api, kkbp_generation, load_prepared,
+                                   read_project, save_prepared, usable_cache)
+from kkvrm.bundle import is_bundle, load_sources as load_bundle_sources
 from kkvrm.defaults import BUST_LIFT, HEIGHT_MAX, HEIGHT_MIN, TARGET_HEIGHT
 from kkvrm.expressions import PRESETS as EXPRESSION_PRESETS, choose_presets
 from kkvrm.meta import DEFAULTS
@@ -26,7 +28,14 @@ from kkvrm.locate import find_card
 from kkvrm.options import validate_options
 from kkvrm.physics import plan_physics
 from kkvrm.physics_sources import load_sources
-from kkvrm.shaders import bust_clothing, is_eye_card, is_skin, lookup_shader, shader_is_alpha, shader_map
+from kkvrm.shaders import bust_clothing, lookup_shader, shader_is_alpha, shader_map
+
+# KKBP 2026 tags every imported object with its Character and Part Role (hook interface 2.x).
+TAG_KEY, TAG_ROLE, TAG_OUTFIT = "kkbp_key", "kkbp_role", "kkbp_outfit"
+CHARACTER_ROLES = ("body", "tears", "gag_eyes", "eyes", "eyebrows")
+OUTFIT_ROLES = ("outfit", "hair")
+NEVER_EXPORTED = ("alt_outfit", "low_poly", "face_card", "sun", "armature", "rig")
+BODY_WITHOUT_CLOTHES = "Body Without Clothes"
 
 RESULT_PREFIX = "KKVRM_RESULT "
 STARTED = time.monotonic()
@@ -92,32 +101,33 @@ def enable(module_names, installed):
     return None
 
 
+def candidates(short, preferred, installed):
+    """Known module IDs first, then the extension from any other repository (``bl_ext.<repo>.<id>``)."""
+    others = sorted(name for name in installed if name.rpartition(".")[2] == short and name not in preferred)
+    return list(preferred) + others
+
+
 def enable_required(required=True):
     installed = installed_modules()
     found = {
-        "mmd_tools": enable(
-            ["bl_ext.blender_org.mmd_tools", "bl_ext.user_default.mmd_tools"],
-            installed,
-        ),
-        "kkbp": enable(
-            ["bl_ext.user_default.kkbp", "bl_ext.blender_org.kkbp"],
-            installed,
-        ),
-        "vrm": enable(
-            ["bl_ext.blender_org.vrm", "bl_ext.user_default.vrm"],
-            installed,
-        ),
+        # mmd_tools is only needed by KKBP 9.x (PMX); enabling it first keeps that import order.
+        "mmd_tools": enable(candidates("mmd_tools", ["bl_ext.blender_org.mmd_tools", "bl_ext.user_default.mmd_tools"], installed), installed),
+        "kkbp": enable(candidates("kkbp", ["bl_ext.user_default.kkbp", "bl_ext.blender_org.kkbp"], installed), installed),
+        "vrm": enable(candidates("vrm", ["bl_ext.blender_org.vrm", "bl_ext.user_default.vrm"], installed), installed),
     }
-    missing = [name for name, module in found.items() if not module]
+    generation = kkbp_generation(found["kkbp"])
+    optional = {"mmd_tools"} if generation == "bundle" else set()
+    missing = [name for name, module in found.items() if not module and name not in optional]
     if missing and required:
         known = sorted(name for name in installed if any(part in name for part in ("kkbp", "mmd", "vrm")))
         fail(
             "Blender is missing add-ons: "
             + ", ".join(missing)
-            + ". Install KKBP Importer, mmd_tools, and the VRM add-on, then enable them. Found: "
+            + ". Install KKBP (2026.12.13 or later; mmd_tools is also needed for KKBP 9.x) and the VRM add-on, "
+            "then enable them. Found: "
             + (", ".join(known) or "none")
         )
-    if found["kkbp"]:
+    if found["kkbp"] and generation == "legacy":
         silence_console(found["kkbp"])
     return found
 
@@ -125,7 +135,10 @@ def enable_required(required=True):
 def silence_console(module_name):
     import importlib
 
-    common = importlib.import_module(module_name + ".common")
+    try:
+        common = importlib.import_module(module_name + ".common")
+    except ImportError:
+        return
 
     def noop():
         return None
@@ -142,7 +155,53 @@ def set_prop(scene, name, value, required=False):
     setattr(scene, name, value)
 
 
-def import_character(args):
+def import_character(args, kkbp_module):
+    """Import with whichever KKBP is installed; returns details for the report."""
+    folder = Path(args["import_dir"])
+    api = kkbp_api(kkbp_module)
+    if is_bundle(folder):
+        if api is None:
+            fail("this export is a KKBP 2026 Export Bundle (manifest.json), but the installed KKBP importer is "
+                 "KKBP 9.x or earlier. Install KKBP 2026.12.13 or later in Blender.")
+        return import_bundle(args, api)
+    if api is not None:
+        fail("this is a KKBP 9.x PMX export, but the installed KKBP importer (2026.x) reads only Export Bundles. "
+             "Export the character again with the KKBP 2026 exporter, or install KKBP 9.x.")
+    import_legacy(args)
+    return {"generation": "legacy", "prepped": prep_character()}
+
+
+# KKVRM needs the FK skeleton with VRM bone names and plain textured materials. Every bone is kept
+# so DynamicBone chains still find their bones; Export Prep's VRM target merges only the helpers
+# VRM's humanoid detection trips over.
+BUNDLE_OPTIONS = {"armature": "fbx_export", "export_target": "vrm", "export_bones": "none",
+                  "export_atlas": "none", "export_body_mask": "shown"}
+
+
+def import_bundle(args, api):
+    options = dict(BUNDLE_OPTIONS, sfw_mode=bool(args.get("sfw")))
+    options.update((args.get("options") or {}).get("kkbp_options") or {})
+    try:
+        result = api.import_bundle(str(Path(args["import_dir"])), options=options)
+    except Exception as exc:  # BundleError, OptionError, MeshLoaderError, missing Pillow
+        problems = getattr(exc, "problems", None)
+        detail = "; ".join(str(item) for item in problems) if problems else str(exc)
+        hint = " Open the KKBP tab in Blender once and click Download Pillow." if "pillow" in detail.lower() else ""
+        fail(f"KKBP could not import the bundle: {detail}{hint}")
+    log_path = str(result.log_path) if getattr(result, "log_path", None) else None
+    if not result.ok:
+        fail(f"KKBP import failed at step {result.failed_step}: {result.error}" + (f" (KKBP log: {log_path})" if log_path else ""))
+    hooks = [{"name": hook.name, "status": hook.status, "reason": hook.reason} for hook in result.hooks]
+    prep = next((hook for hook in hooks if hook["name"] == "Export Prep"), None)
+    if prep is not None and prep["status"] != "ran":
+        fail(f"KKBP Export Prep did not run ({prep['status']}: {prep['reason'] or 'no reason given'})"
+             + (f"; KKBP log: {log_path}" if log_path else ""))
+    return {"generation": "bundle", "character_key": result.character_key, "character_name": result.character_name,
+            "game": result.game, "warnings": [str(item) for item in result.warnings][:50],
+            "hooks": hooks, "log_path": log_path, "prepped": prep is not None}
+
+
+def import_legacy(args):
     if not hasattr(bpy.context.scene, "kkbp"):
         fail("KKBP Importer is not loaded")
     scene = bpy.context.scene.kkbp
@@ -195,6 +254,11 @@ def is_hidden(obj):
     return bool(obj.hide_render or obj.hide_viewport or obj.hide_get())
 
 
+def visible(obj):
+    """Shown in the view layer, including KKBP 2026's hidden-Collection (eye icon) outfits."""
+    return in_view_layer(obj) and not is_hidden(obj) and obj.visible_get()
+
+
 def in_view_layer(obj):
     return obj.name in bpy.context.view_layer.objects
 
@@ -213,10 +277,12 @@ def attached(obj, armature):
     return False
 
 
-def choose_armature():
+def choose_armature(character_key=None):
     armatures = [obj for obj in bpy.data.objects if obj.type == "ARMATURE"]
     if not armatures:
         fail("KKBP import created no armature")
+    tagged = [obj for obj in armatures if character_key and obj.get(TAG_KEY) == character_key and obj.get(TAG_ROLE) == "armature"]
+    armatures = tagged or armatures
 
     def score(obj):
         found, missing = match_humanoid(bone.name for bone in obj.data.bones)
@@ -228,15 +294,96 @@ def choose_armature():
     return armatures[0]
 
 
-def collect_meshes(armature, include_hidden, options=None):
+def _layer_path(layer, collection, path=()):
+    path = path + (layer,)
+    if layer.collection == collection:
+        return path
+    for child in layer.children:
+        found = _layer_path(child, collection, path)
+        if found:
+            return found
+    return None
+
+
+def reveal(obj):
+    """Make a Part exportable: KKBP 2026 puts hidden outfits and NSFW meshes in hidden Collections."""
+    root = bpy.context.view_layer.layer_collection
+    for collection in obj.users_collection:
+        for layer in _layer_path(root, collection) or ():
+            layer.exclude = False
+            layer.hide_viewport = False
+            layer.collection.hide_viewport = False
+            layer.collection.hide_render = False
+    obj.hide_viewport = False
+    obj.hide_render = False
+    if in_view_layer(obj):
+        obj.hide_set(False)
+
+
+def _matches(obj, options):
+    if options.get("include_mesh") and not any(fnmatch.fnmatchcase(obj.name.lower(), pattern.lower()) for pattern in options["include_mesh"]):
+        return False
+    return not any(fnmatch.fnmatchcase(obj.name.lower(), pattern.lower()) for pattern in options.get("exclude_mesh", []))
+
+
+def shown_outfits(armature):
+    """The Outfits KKBP 2026 showed after import, recorded before KKVRM reveals anything."""
+    return sorted({int(obj[TAG_OUTFIT]) for obj in bpy.data.objects
+                   if obj.type == "MESH" and obj.get(TAG_ROLE) in OUTFIT_ROLES and obj.get(TAG_OUTFIT) is not None
+                   and attached(obj, armature) and in_view_layer(obj) and obj.visible_get()})
+
+
+def collect_meshes(armature, include_hidden, options=None, shown=None, reveal_selected=False):
     options = options or {}
+    candidates = [obj for obj in bpy.data.objects if obj.type == "MESH" and attached(obj, armature) and not is_hitbox(obj)]
+    if any(obj.get(TAG_ROLE) for obj in candidates):
+        meshes, seen_outfits = collect_parts(candidates, include_hidden, options, shown, reveal_selected)
+    else:
+        meshes, seen_outfits = collect_legacy(candidates, include_hidden, options)
+    if options.get("outfit") is not None and seen_outfits and options["outfit"] not in seen_outfits:
+        fail(f"outfit {options['outfit']} not found; available: {sorted(seen_outfits)}")
+    if not meshes:
+        fail("no meshes to export")
+    return meshes
+
+
+def collect_parts(candidates, include_hidden, options, shown=None, reveal_selected=False):
+    """KKBP 2026: choose meshes by Part Role and Outfit tags instead of object names. Without
+    ``--outfit``, the Outfits KKBP showed (``shown``) are exported, or every Outfit with include_hidden."""
+    meshes, seen_outfits = [], set()
+    chosen = options.get("outfit")
+    for obj in candidates:
+        role, outfit = obj.get(TAG_ROLE), obj.get(TAG_OUTFIT)
+        if role in NEVER_EXPORTED:
+            continue
+        if role == "nsfw":
+            if not options.get("nsfw_meshes"):
+                continue
+        elif role in OUTFIT_ROLES and outfit is not None:
+            seen_outfits.add(int(outfit))
+            if chosen is not None:
+                if int(outfit) != chosen:
+                    continue
+            elif not include_hidden and (int(outfit) not in shown if shown is not None else not visible(obj)):
+                continue
+        elif role not in CHARACTER_ROLES and role not in OUTFIT_ROLES:
+            if not include_hidden and not visible(obj):
+                continue
+        if not _matches(obj, options):
+            continue
+        if reveal_selected:
+            reveal(obj)
+            if not in_view_layer(obj):
+                print(f"skip {obj.name}: its collection is not in the view layer")
+                continue
+        meshes.append(obj)
+    return meshes, seen_outfits
+
+
+def collect_legacy(candidates, include_hidden, options):
     meshes = []
     seen_outfits = set()
-    for obj in bpy.data.objects:
-        if obj.type != "MESH" or not attached(obj, armature):
-            continue
-        if is_hitbox(obj):
-            continue
+    for obj in candidates:
         if not include_hidden and (is_hidden(obj) or not in_view_layer(obj)):
             continue
         if not in_view_layer(obj):
@@ -247,16 +394,10 @@ def collect_meshes(armature, include_hidden, options=None):
             seen_outfits.add(int(match.group(1)))
             if options.get("outfit") is not None and int(match.group(1)) != options["outfit"]:
                 continue
-        if options.get("include_mesh") and not any(fnmatch.fnmatchcase(obj.name.lower(), pattern.lower()) for pattern in options["include_mesh"]):
-            continue
-        if any(fnmatch.fnmatchcase(obj.name.lower(), pattern.lower()) for pattern in options.get("exclude_mesh", [])):
+        if not _matches(obj, options):
             continue
         meshes.append(obj)
-    if options.get("outfit") is not None and seen_outfits and options["outfit"] not in seen_outfits:
-        fail(f"outfit {options['outfit']} not found; available: {sorted(seen_outfits)}")
-    if not meshes:
-        fail("no meshes to export")
-    return meshes
+    return meshes, seen_outfits
 
 
 def world_height(meshes):
@@ -297,14 +438,14 @@ def strip_modifiers(meshes):
                 obj.modifiers.remove(modifier)
 
 
-def lift_bust_clothing(meshes, distance=BUST_LIFT, material_patterns=()):
+def lift_bust_clothing(meshes, distance=BUST_LIFT, material_patterns=(), sources=None):
     import numpy
 
     corrections = []
     if not distance or distance <= 0:
         return corrections
     for obj in meshes:
-        if not bust_clothing(obj.name):
+        if obj.get(TAG_ROLE) in CHARACTER_ROLES + ("hair", "nsfw") or (not obj.get(TAG_ROLE) and not bust_clothing(obj.name)):
             continue
         groups = {
             group.index
@@ -319,7 +460,7 @@ def lift_bust_clothing(meshes, distance=BUST_LIFT, material_patterns=()):
         allowed = set()
         for polygon in mesh.polygons:
             material = obj.material_slots[polygon.material_index].material if polygon.material_index < len(obj.material_slots) else None
-            if material is None or is_skin(material.name) or is_eye_card(material.name):
+            if material is None or material_kind(material, sources) in ("skin", "eye", "hair"):
                 continue
             if not material_patterns or any(fnmatch.fnmatchcase(material.name.lower(), pattern.lower()) for pattern in material_patterns):
                 allowed.update(polygon.vertices)
@@ -411,6 +552,39 @@ def usable_image(image):
     return True
 
 
+# KKBP 9.x names the baked light texture node "_light.png"; KKBP 2026's plain export material
+# names it "tex.main.light" (the light bake with the alpha mask folded in).
+# Eyes, tears and gag eyes keep KKBP's own materials, whose colour node is "tex.main" ("tex.main.0"
+# for the gag eyes' first pattern).
+LIGHT_NODES = ("_light.png", "tex.main.light", "tex.main", "tex.main.0")
+
+
+def light_image(material):
+    for node_name in LIGHT_NODES:
+        image = image_from_node(material, node_name)
+        if image is not None:
+            return image
+    return bpy.data.images.get(material.get("kkvrm_light_image", "")) if material else None
+
+
+def default_alpha(material, path, shader, sources):
+    """VRM alpha mode: the bundle's Blend Mode when known, else the legacy heuristics."""
+    info = material_info(material, sources)
+    if info is not None and info.get("alpha_mode"):
+        return info["alpha_mode"]
+    kind = material_kind(material, sources)
+    if kind == "eye":
+        return "BLEND"
+    if kind == "skin":
+        return "OPAQUE"
+    return "MASK" if path is not None and (shader_is_alpha(shader) or texture_has_cutout(path)) else "OPAQUE"
+
+
+def material_shader(material, shaders, sources):
+    info = material_info(material, sources)
+    return info["shader"] if info is not None else lookup_shader(material.name, material.get("id"), shaders)
+
+
 def image_from_node(material, node_name):
     if not material or not material.node_tree:
         return None
@@ -480,15 +654,17 @@ def prepare_images(meshes, folder, sources, writable_folder=None):
             if material is None or material.name in prepared:
                 continue
             prepared.add(material.name)
-            light = image_from_node(material, "_light.png") or bpy.data.images.get(material.get("kkvrm_light_image", ""))
+            light = light_image(material)
             path = image_file(light)
-            shader = lookup_shader(material.name, material.get("id"), shaders)
-            mode = material.get("kkvrm_default_alpha_mode") or ("BLEND" if is_eye_card(material.name) else "OPAQUE" if is_skin(material.name) else \
-                "MASK" if path is not None and (shader_is_alpha(shader) or texture_has_cutout(path)) else "OPAQUE")
+            shader = material_shader(material, shaders, sources)
+            mode = material.get("kkvrm_default_alpha_mode") or default_alpha(material, path, shader, sources)
             material["kkvrm_default_alpha_mode"] = mode
             if light:
                 material["kkvrm_light_image"] = light.name
+                light.use_fake_user = True
             mask = bpy.data.images.get(material.get("kkvrm_mask_image", ""))
+            if material_info(material, sources) is not None:
+                continue  # KKBP 2026 already folded the alpha mask into the light texture.
             if mode == "MASK" and mask:
                 mask.use_fake_user = True
             elif mode == "MASK" and light:
@@ -515,10 +691,10 @@ def assign_materials(meshes, folder, options=None, sources=None):
             material = slot.material
             if material is None or material.name in done:
                 continue
-            light = image_from_node(material, "_light.png") or bpy.data.images.get(material.get("kkvrm_light_image", ""))
+            light = light_image(material)
             base_image = light
             light_path = image_file(light)
-            shader = lookup_shader(material.name, material.get("id"), shaders)
+            shader = material_shader(material, shaders, sources)
             overrides = {}
             for pattern, value in options.get("material_overrides", {}).items():
                 if fnmatch.fnmatchcase(material.name.lower(), pattern.lower()):
@@ -527,21 +703,9 @@ def assign_materials(meshes, folder, options=None, sources=None):
                 mode = material["kkvrm_default_alpha_mode"]
                 cutoff = 0.5 if mode in ("BLEND", "MASK") else 1.0
                 sided = True
-            elif is_eye_card(material.name):
-                mode = "BLEND"
-                cutoff = 0.5
-                sided = True
-            elif is_skin(material.name):
-                mode = "OPAQUE"
-                cutoff = 1.0
-                sided = True
-            elif light_path is not None and (shader_is_alpha(shader) or texture_has_cutout(light_path)):
-                mode = "MASK"
-                cutoff = 0.5
-                sided = True
             else:
-                mode = "OPAQUE"
-                cutoff = 1.0
+                mode = default_alpha(material, light_path, shader, sources)
+                cutoff = 0.5 if mode in ("BLEND", "MASK") else 1.0
                 sided = True
             mode = overrides.get("alpha_mode", mode)
             cutoff = float(overrides.get("alpha_cutoff", cutoff))
@@ -625,6 +789,53 @@ def assign_expressions(armature, meshes):
             bind.index = key_name
             bind.weight = 1.0
     return {"shape_keys": len(grouped), "preset_binds": presets, "custom": custom}
+
+
+def body_without_clothes(armature, meshes, mode="keep"):
+    """KKBP 2026.12.13's Body Without Clothes key: keep it as an expression, bake it in, or drop it."""
+    import numpy
+
+    touched = []
+    for obj in meshes:
+        keys = obj.data.shape_keys
+        block = keys.key_blocks.get(BODY_WITHOUT_CLOTHES) if keys else None
+        if block is None or mode == "keep":
+            if block is not None:
+                touched.append(obj.name)
+            continue
+        if mode == "apply":
+            count = len(obj.data.vertices) * 3
+            basis, target, other = (numpy.empty(count, dtype=numpy.float32) for _ in range(3))
+            keys.reference_key.data.foreach_get("co", basis)
+            block.data.foreach_get("co", target)
+            delta = target - basis
+            for item in keys.key_blocks:
+                if item == block or item.relative_key != keys.reference_key and item != keys.reference_key:
+                    continue
+                item.data.foreach_get("co", other)
+                item.data.foreach_set("co", other + delta)
+            keys.reference_key.data.foreach_get("co", basis)
+            obj.data.vertices.foreach_set("co", basis)
+        obj.shape_key_remove(block)
+        obj.data.update()
+        touched.append(obj.name)
+    if mode != "keep" and touched:
+        prune_expression_binds(armature, {BODY_WITHOUT_CLOTHES})
+    return {"mode": mode, "meshes": touched}
+
+
+def prune_expression_binds(armature, key_names):
+    expressions = armature.data.vrm_addon_extension.vrm1.expressions
+    groups = list(expressions.custom) + [getattr(expressions.preset, name, None) for name in EXPRESSION_PRESETS]
+    for expression in groups:
+        if expression is None:
+            continue
+        for index in reversed(range(len(expression.morph_target_binds))):
+            if expression.morph_target_binds[index].index in key_names:
+                expression.morph_target_binds.remove(index)
+    for index in reversed(range(len(expressions.custom))):
+        if expressions.custom[index].custom_name in key_names and not len(expressions.custom[index].morph_target_binds):
+            expressions.custom.remove(index)
 
 
 def expression_signature(meshes):
@@ -753,31 +964,37 @@ def main():
         if not args.get("springs", True):
             options["physics"]["types"] = {kind: False for kind in options["physics"]["types"]}
         if project is None:
-            progress("Importing KKBP character")
-            import_character(dict(args, sfw=options["sfw"]))
-            progress("Preparing humanoid rig")
-            prepped = prep_character()
-            sources = load_sources(args["import_dir"])
-            sources["shaders"] = shader_map(args["import_dir"])
+            progress("Importing KKBP character" + (" (Export Bundle)" if is_bundle(args["import_dir"]) else ""))
+            kkbp = import_character(dict(args, sfw=options["sfw"], options=options), found["kkbp"])
+            prepped = kkbp.pop("prepped")
+            if kkbp["generation"] == "bundle":
+                sources = load_bundle_sources(args["import_dir"])
+                sources["warnings"].extend(f"KKBP: {item}" for item in kkbp["warnings"][:20])
+            else:
+                sources = load_sources(args["import_dir"])
+                sources["shaders"] = shader_map(args["import_dir"])
             if not prepped:
                 sources["warnings"].append("KKBP prep did not finish; rig/physics coverage requires review")
         else:
             prepped = project["prepped"]
+            kkbp = project.get("kkbp") or {"generation": "legacy"}
             sources = project["sources"]
             args["import_dir"] = project["import_dir"]
             args["packed_thumbnail"] = project.get("thumbnail_image")
             if project["environment"] != environment_identity(current_environment):
                 sources.setdefault("warnings", []).append("prepared model was created with different Blender/extension versions")
         object_mode()
-        armature = choose_armature()
-        meshes = collect_meshes(armature, options["include_hidden"], options)
+        armature = choose_armature(kkbp.get("character_key"))
+        if kkbp.get("generation") == "bundle" and "shown_outfits" not in kkbp:
+            kkbp["shown_outfits"] = shown_outfits(armature)
+        meshes = collect_meshes(armature, options["include_hidden"], options, kkbp.get("shown_outfits"), reveal_selected=True)
         if action == "inspect":
             humanoid = assign_humanoid(armature)
             records, weights, _points = inventory(armature, meshes, sources)
             physics = plan_physics(records, options["physics"], sources, humanoid, weights, options["outfit"])
             for chain in physics["chains"]:
                 chain.pop("data", None)
-            emit({"ok": True, "prepped": prepped, "environment": current_environment,
+            emit({"ok": True, "prepped": prepped, "environment": current_environment, "kkbp": kkbp,
                   "height": world_height(meshes), "humanoid": humanoid, "physics": physics,
                   "meshes": [obj.name for obj in meshes]})
             return
@@ -789,7 +1006,7 @@ def main():
             thumbnail_image = bpy.data.images.load(thumbnail, check_existing=True) if thumbnail and Path(thumbnail).is_file() else None
             if thumbnail_image:
                 thumbnail_image.use_fake_user = True
-            project = {"schema_version": 1, "phase": "prepared", "prepped": prepped,
+            project = {"schema_version": 1, "phase": "prepared", "prepped": prepped, "kkbp": kkbp,
                        "import_dir": args["import_dir"], "sources": sources,
                        "environment": environment_identity(current_environment),
                        "thumbnail_image": thumbnail_image.name if thumbnail_image else None,
@@ -831,7 +1048,11 @@ def main():
         scale_factor = height / original_height if original_height > 0.001 else 1.0
         strip_modifiers(meshes)
         fix_normals(meshes)
-        corrections = lift_bust_clothing(meshes, options["bust_lift"], options["bust_materials"])
+        body_shape = body_without_clothes(armature, meshes, options["body_without_clothes"])
+        if any(obj.get(TAG_ROLE) == "nsfw" for obj in meshes) and not (args.get("meta") or {}).get("allow_sexual"):
+            sources.setdefault("warnings", []).append(
+                "NSFW meshes are exported but the VRM metadata does not allow sexual usage; consider --sexual-ok")
+        corrections = lift_bust_clothing(meshes, options["bust_lift"], options["bust_materials"], sources)
         humanoid = assign_humanoid(armature)
         progress("Building spring chains and colliders")
         physics = apply_physics(armature, meshes, options["physics"], sources, humanoid,
@@ -856,6 +1077,9 @@ def main():
                 "expressions": expressions,
                 "meshes": [obj.name for obj in meshes],
                 "corrections": corrections,
+                "body_without_clothes": body_shape,
+                "kkbp": kkbp,
+                "warnings": list(dict.fromkeys(sources.get("warnings", []))),
                 "source_height": original_height,
                 "scale_factor": scale_factor,
                 "cache_hit": cache_hit,

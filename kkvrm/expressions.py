@@ -11,7 +11,14 @@ VISEMES = {
     "mouth big e": "ee",
     "mouth o big": "oh",
     "mouth big o": "oh",
+    # KKBP 2026 bundles add lip-sync recipes baked from the game's vowel shapes; prefer them.
+    "mouth a": "aa",
+    "mouth i": "ih",
+    "mouth u": "ou",
+    "mouth e": "ee",
+    "mouth o": "oh",
 }
+RECIPE_VISEMES = {"mouth a", "mouth i", "mouth u", "mouth e", "mouth o"}
 
 PRESETS = (
     "happy",
@@ -52,6 +59,8 @@ def rank(name, preset):
             return 3
         if "smiling" in text:
             return 2
+    if text in RECIPE_VISEMES:
+        return 6
     if preset in VISEMES.values() or preset.startswith("blink"):
         return 5
     return 1
@@ -80,7 +89,7 @@ def classify(name):
         return "blink_left"
     if "wink right" in text or "winking r" in text:
         return "blink_right"
-    if text in {"eye closed", "eyes closed", "eye default closed"}:
+    if text in {"eye closed", "eyes closed", "eye default closed", "eye blink"}:
         return "blink"
     if text in VISEMES:
         return VISEMES[text]

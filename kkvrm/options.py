@@ -1,4 +1,5 @@
 import copy
+import math
 
 from .defaults import BUST_LIFT, BUST_LIFT_MAX
 from .physics import finite_number, merge_config, normalize_config
@@ -9,7 +10,14 @@ DEFAULTS = {
     "bust_lift": BUST_LIFT, "height": "auto", "outfit": None,
     "include_mesh": [], "exclude_mesh": [], "bust_materials": [],
     "material_overrides": {}, "physics": {"preset": "legacy"},
+    # KKBP 2026.12.13: NSFW meshes are a hidden Part; Body Without Clothes is a body shape key.
+    "nsfw_meshes": False, "body_without_clothes": "keep",
+    # Extra KKBP 2026 Import Options passed to kkbp.import_bundle, such as {"separate_clothing": true}.
+    "kkbp_options": {},
 }
+BODY_WITHOUT_CLOTHES = ("keep", "apply", "drop")
+# KKVRM decides these; letting a profile change them would break the VRM rig or materials.
+RESERVED_KKBP_OPTIONS = {"armature", "export_target", "export_atlas", "export_bones", "sfw_mode"}
 
 
 def merge_options(base, updates):
@@ -22,7 +30,7 @@ def merge_options(base, updates):
     for key, value in (updates or {}).items():
         if key == "physics":
             result[key] = merge_config(result.get(key, {}), value)
-        elif key == "material_overrides" and isinstance(value, dict):
+        elif key in ("material_overrides", "kkbp_options") and isinstance(value, dict):
             result.setdefault(key, {}).update(copy.deepcopy(value))
         else:
             result[key] = copy.deepcopy(value)
@@ -31,7 +39,7 @@ def merge_options(base, updates):
 
 def validate_options(raw):
     result = merge_options(DEFAULTS, raw)
-    for field in ("sfw", "include_hidden", "keep_blend", "cache"):
+    for field in ("sfw", "include_hidden", "keep_blend", "cache", "nsfw_meshes"):
         if not isinstance(result[field], bool):
             raise ValueError(f"{field} must be true or false")
     lift = finite_number(result["bust_lift"], "bust_lift")
@@ -66,5 +74,16 @@ def validate_options(raw):
             raise ValueError(f"invalid alpha_cutoff: {pattern}")
         if "double_sided" in material and not isinstance(material["double_sided"], bool):
             raise ValueError(f"double_sided must be true or false: {pattern}")
+    if result["body_without_clothes"] not in BODY_WITHOUT_CLOTHES:
+        raise ValueError(f"body_without_clothes must be one of: {', '.join(BODY_WITHOUT_CLOTHES)}")
+    if not isinstance(result["kkbp_options"], dict):
+        raise ValueError("kkbp_options must be an object of KKBP Import Option names and values")
+    for name, value in result["kkbp_options"].items():
+        if not isinstance(name, str) or not name or not name.replace("_", "").isalnum() or name != name.lower():
+            raise ValueError(f"invalid KKBP Import Option name: {name!r}")
+        if name in RESERVED_KKBP_OPTIONS:
+            raise ValueError(f"KKBP Import Option {name} is set by KKVRM; use the matching KKVRM option instead")
+        if not isinstance(value, (bool, int, float, str)) or (isinstance(value, float) and not math.isfinite(value)):
+            raise ValueError(f"KKBP Import Option {name} must be a boolean, number or string")
     result["physics"] = normalize_config(result["physics"])
     return result

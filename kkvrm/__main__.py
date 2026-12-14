@@ -2,19 +2,21 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__
+from . import __version__, bundle
 from .card import CardError, identify_path
 from .config import config_path, find_blender, load, resolve_blender, save
 from .inspection import inspect_export
 from .jsonio import read_object, write_object
-from .locate import character_name, find_card, list_exports, resolve_input
+from .locate import character_name, export_format, find_card, is_export_dir, latest_export, list_exports, resolve_input
 from .meta import AVATAR, COMMERCIAL, CREDIT, MODIFICATION, _apply, build_meta
-from .options import merge_options, validate_options
+from .options import BODY_WITHOUT_CLOTHES, merge_options, validate_options
 from .outputs import format_stem, safe_stem
 from .physics import CATEGORIES, PRESETS, merge_config
 from .pmx import PmxError
@@ -99,11 +101,18 @@ def add_conversion_options(parser):
     parser.add_argument("--include-mesh", action="append", help="include only matching mesh names (repeatable)")
     parser.add_argument("--exclude-mesh", action="append", help="exclude matching mesh names (repeatable)")
     parser.add_argument("--material-config", help="JSON material-name patterns with alpha_mode/cutoff/double_sided")
+    parser.add_argument("--nsfw-meshes", action=argparse.BooleanOptionalAction, default=None,
+                        help="KKBP 2026.12.13+: include the NSFW meshes KKBP imports into a hidden collection")
+    parser.add_argument("--body-without-clothes", choices=BODY_WITHOUT_CLOTHES,
+                        help="KKBP 2026.12.13+ body shape key: keep as a VRM expression, apply to the base mesh, or drop")
+    parser.add_argument("--kkbp-option", action="append", metavar="NAME=VALUE",
+                        help="extra KKBP 2026 Import Option, e.g. separate_clothing=true (repeatable)")
 
 
 def _conversion_overrides(args):
     result = {}
-    for field in ("sfw", "include_hidden", "keep_blend", "cache", "height", "outfit", "include_mesh", "exclude_mesh", "bust_lift"):
+    for field in ("sfw", "include_hidden", "keep_blend", "cache", "height", "outfit", "include_mesh", "exclude_mesh", "bust_lift",
+                  "nsfw_meshes", "body_without_clothes"):
         value = getattr(args, field, None)
         if value is not None:
             result[field] = value
@@ -113,6 +122,8 @@ def _conversion_overrides(args):
         result["bust_materials"] = args.bust_material
     if getattr(args, "material_config", None):
         result["material_overrides"] = read_object(args.material_config)
+    if getattr(args, "kkbp_option", None):
+        result["kkbp_options"] = dict(parse_kkbp_option(item) for item in args.kkbp_option)
     physics = read_object(args.physics_config) if getattr(args, "physics_config", None) else {}
     if getattr(args, "physics_preset", None):
         physics["preset"] = args.physics_preset
@@ -129,6 +140,28 @@ def _conversion_overrides(args):
     if physics:
         result["physics"] = physics
     return result
+
+
+def parse_kkbp_option(text):
+    """``name=value`` with value parsed as a boolean, integer, float or string."""
+    name, separator, raw = str(text).partition("=")
+    name = name.strip()
+    if not separator or not name:
+        raise ValueError(f"--kkbp-option needs NAME=VALUE, not {text!r}")
+    raw = raw.strip()
+    lowered = raw.lower()
+    if lowered in ("true", "on", "yes"):
+        return name, True
+    if lowered in ("false", "off", "no"):
+        return name, False
+    for kind in (int, float):
+        try:
+            value = kind(raw)
+        except ValueError:
+            continue
+        if math.isfinite(value):
+            return name, value
+    return name, raw
 
 
 def _cmd_config(args):
@@ -204,23 +237,70 @@ def _game_for(card, fallback=None):
         return None
 
 
+def describe_export(folder, card=None, game=None):
+    folder = Path(folder)
+    entry = {"name": character_name(folder), "folder": str(folder), "format": export_format(folder),
+             "game": _game_for(card, game), "card": str(card) if card else None,
+             "modified": datetime.fromtimestamp(folder.stat().st_mtime).isoformat(timespec="seconds")}
+    if entry["format"] == "bundle":
+        try:
+            summary = bundle.info(folder)
+        except bundle.BundleError as exc:
+            entry["error"] = str(exc)
+            return entry
+        entry.update(game=bundle.GAME_NAMES.get(summary["game"], summary["game"]), kkbp_game=summary["game"],
+                     schema_version=summary["schema_version"], exporter_version=summary["exporter_version"],
+                     exported_at=summary["exported_at"], outfits=summary["outfits"], features=summary["features"],
+                     glb_bytes=sum(path.stat().st_size for path in folder.rglob("*.glb")))
+        if summary["warnings"]:
+            entry["warnings"] = summary["warnings"]
+    else:
+        pmx = sorted(folder.glob("*.pmx"))
+        entry.update(pmx=len(pmx), has_pmx=bool(pmx), pmx_bytes=sum(path.stat().st_size for path in pmx))
+    return entry
+
+
+def _size(count):
+    for unit in ("B", "KB", "MB", "GB"):
+        if count < 1024 or unit == "GB":
+            return f"{count:.0f} {unit}" if unit == "B" else f"{count:.1f} {unit}"
+        count /= 1024
+    return str(count)
+
+
+def format_table(entries):
+    rows = [("NAME", "GAME", "FORMAT", "OUTFITS", "SIZE", "MODIFIED")]
+    for entry in entries:
+        kind = f"bundle {entry['schema_version']}" if entry.get("schema_version") else entry.get("format") or "?"
+        outfits = ",".join(str(item) for item in entry.get("outfits", [])) or "-"
+        size = _size(entry.get("glb_bytes", entry.get("pmx_bytes", 0)))
+        rows.append((entry["name"], entry.get("game") or "?", kind, outfits, size, entry["modified"].replace("T", " ")))
+    widths = [max(len(str(row[index])) for row in rows) for index in range(len(rows[0]))]
+    return "\n".join("  ".join(str(value).ljust(width) for value, width in zip(row, widths)).rstrip() for row in rows)
+
+
 def _cmd_list(args):
     stored = load()
-    source = Path(args.input).expanduser()
+    source = Path(args.input).expanduser() if args.input else _export_root(args, stored)
     roots = list_exports(source) if source.is_dir() else []
     if roots:
         found = [(folder.resolve(), find_card(folder), None) for folder in roots]
     else:
         found = [resolve_input(source, export_root=args.export_root or stored.get("export_root"))]
-    report = []
-    for folder, card, game in found:
-        pmx = sorted(folder.glob("*.pmx"))
-        report.append({"name": character_name(folder), "folder": str(folder),
-                       "game": _game_for(card, game), "card": str(card) if card else None,
-                       "pmx": len(pmx), "has_pmx": bool(pmx),
-                       "pmx_bytes": sum(path.stat().st_size for path in pmx),
-                       "modified": datetime.fromtimestamp(folder.stat().st_mtime).isoformat(timespec="seconds")})
-    _print_json(report)
+    report = [describe_export(folder, card, game) for folder, card, game in found]
+    if args.sort == "time":
+        report.sort(key=lambda entry: entry.get("exported_at") or entry["modified"], reverse=True)
+    if args.table:
+        print(format_table(report))
+    else:
+        _print_json(report)
+
+
+def _export_root(args, stored):
+    root = getattr(args, "export_root", None) or stored.get("export_root")
+    if not root:
+        raise ValueError("no input given and no export root configured; run: kkvrm config --export-root \"...\\KKBP Exports\"")
+    return Path(root).expanduser()
 
 
 def _convert_resolved(args, folder, card, game, output, settings):
@@ -235,18 +315,69 @@ def _convert_resolved(args, folder, card, game, output, settings):
                    cache_root=args.cache_dir)
 
 
+def _duration(seconds):
+    seconds = max(0, int(round(seconds or 0)))
+    return f"{seconds // 60}m {seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+def summarize(result):
+    """One readable line per converted model, plus any warnings Blender reported."""
+    parts = [f"{Path(result['output']).name}:"]
+    if result.get("height"):
+        parts.append(f"{result['height']:.2f} m,")
+    for key, label in (("bones", "humanoid bones"), ("springs", "springs"), ("colliders", "colliders"),
+                       ("materials", "materials")):
+        if key in result:
+            parts.append(f"{result[key]} {label},")
+    expressions = result.get("expressions") or {}
+    if expressions:
+        parts.append(f"{expressions.get('preset_binds', 0)} preset + {expressions.get('custom', 0)} custom expressions,")
+    if result.get("cache_hit"):
+        parts.append("cache hit,")
+    parts.append(f"in {_duration(result.get('elapsed_seconds'))}")
+    lines = [" ".join(parts)]
+    warnings = result.get("warnings") or []
+    for warning in warnings[:5]:
+        lines.append(f"  warning: {warning}")
+    if len(warnings) > 5:
+        lines.append(f"  ... {len(warnings) - 5} more warnings in {Path(result['output']).with_suffix('.report.json').name}")
+    return "\n".join(lines)
+
+
+def open_folder(path):
+    """Show a folder in the platform's file manager; failures are reported, not raised."""
+    try:
+        if os.name == "nt":
+            os.startfile(str(path))  # noqa: S606 - opening the user's own output folder
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        print(f"could not open {path}: {exc}", file=sys.stderr)
+
+
 def _cmd_convert(args):
     if args.jobs < 1:
         raise ValueError("jobs must be at least 1")
+    stored = load()
+    if args.latest:
+        base = Path(args.input).expanduser() if args.input else _export_root(args, stored)
+        args.input = str(latest_export(base))
+        if not args.quiet:
+            print(f"latest export: {args.input}", file=sys.stderr)
+    elif not args.input:
+        raise ValueError("convert needs an export folder or card (or --latest)")
     source = Path(args.input).expanduser()
     roots = list_exports(source) if source.is_dir() else []
     targets = roots or [source]
     if roots and args.name:
         raise ValueError("--name applies to one model; use --name-template for a batch")
-    out_dir = (Path(args.output).expanduser() if args.output else Path.cwd()) if roots else None
+    if getattr(args, "output_dir", None):
+        out_dir = Path(args.output_dir)
+    else:
+        out_dir = (Path(args.output).expanduser() if args.output else Path.cwd()) if roots else None
     if out_dir is not None and out_dir.suffix.lower() == ".vrm":
         raise ValueError("batch convert needs an output directory, not a .vrm file")
-    stored = load()
     overrides = _conversion_overrides(args)
     planned, used, origins, failures = [], set(), set(), []
     for target in targets:
@@ -297,6 +428,8 @@ def _cmd_convert(args):
     for result in results:
         if result.get("ok", True):
             print(result["output"])
+            if not args.quiet and not args.dry_run:
+                print(summarize(result), file=sys.stderr)
         else:
             failures.append(result)
     for failure in failures:
@@ -305,12 +438,49 @@ def _cmd_convert(args):
     if roots or failures:
         noun = "planned" if args.dry_run else "converted"
         print(f"{completed} {noun}, {len(failures)} failed", file=sys.stderr)
+    if getattr(args, "open", False) and completed and not args.dry_run:
+        open_folder(Path(next(result["output"] for result in results if result.get("ok", True))).parent)
     if args.batch_report and not args.dry_run:
         write_object(Path(args.batch_report).expanduser(), {
             "ok": not failures, "converted": completed, "failed": len(failures),
             "results": sorted(results + [failure for failure in failures if failure not in results], key=lambda item: item["input"]),
         })
     return 1 if failures else 0
+
+
+def _cmd_watch(args):
+    """Convert every export that appears under the export root; a bundle counts once its manifest exists."""
+    stored = load()
+    root = Path(args.input).expanduser() if args.input else _export_root(args, stored)
+    if not root.is_dir():
+        raise FileNotFoundError(f"export root not found: {root}")
+    out_dir = Path(args.output).expanduser() if args.output else Path.cwd()
+    if out_dir.suffix.lower() == ".vrm":
+        raise ValueError("watch needs an output directory, not a .vrm file")
+    if args.interval <= 0 or not math.isfinite(args.interval):
+        raise ValueError("interval must be positive")
+    seen = set() if args.existing else {os.path.normcase(str(path.resolve())) for path in list_exports(root)}
+    if not args.quiet:
+        print(f"watching {root} -> {out_dir} (Ctrl+C to stop)", file=sys.stderr)
+    failures = 0
+    while True:
+        for folder in list_exports(root):
+            key = os.path.normcase(str(folder.resolve()))
+            if key in seen or not is_export_dir(folder):
+                continue
+            seen.add(key)
+            batch = argparse.Namespace(**dict(vars(args), input=str(folder), latest=False, jobs=1, batch_report=None,
+                                              output=None, output_dir=str(out_dir)))
+            if not args.quiet:
+                print(f"new export: {folder.name}", file=sys.stderr)
+            try:
+                failures += _cmd_convert(batch) or 0
+            except (CardError, OSError, RuntimeError, PmxError, ValueError) as exc:
+                failures += 1
+                print(f"failed {folder.name}: {exc}", file=sys.stderr)
+        if args.once:
+            return 1 if failures else 0
+        time.sleep(args.interval)
 
 
 def _cmd_check(args):
@@ -371,11 +541,14 @@ def add_execution_flags(parser):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="kkvrm", description="Convert KKBP exports to VRM 1.0 with configurable physics")
+    parser = argparse.ArgumentParser(prog="kkvrm", description="Convert KKBP exports (2026 Export Bundles or 9.x PMX) to VRM 1.0 with configurable physics")
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(dest="command", required=True)
     conversion = sub.add_parser("convert", help="convert one export or a directory of exports")
-    conversion.add_argument("input")
+    conversion.add_argument("input", nargs="?", help="export folder, card png, or directory of exports")
+    conversion.add_argument("--latest", action="store_true",
+                            help="convert the most recent export in INPUT or the configured export root")
+    conversion.add_argument("--open", action="store_true", help="open the output folder when done")
     conversion.add_argument("--export-root")
     conversion.add_argument("--jobs", type=int, default=1, help="parallel Blender instances; each consumes substantial RAM")
     conversion.add_argument("--name-template", help="{name}, {folder}, {version}; no path components")
@@ -402,9 +575,23 @@ def main(argv=None):
     inspection.set_defaults(func=_cmd_inspect)
 
     listing = sub.add_parser("list", help="list the exports a path would convert")
-    listing.add_argument("input")
+    listing.add_argument("input", nargs="?", help="defaults to the configured export root")
     listing.add_argument("--export-root")
+    listing.add_argument("--table", action="store_true", help="print a readable table instead of JSON")
+    listing.add_argument("--sort", choices=("name", "time"), default="name", help="sort by name or newest first")
     listing.set_defaults(func=_cmd_list)
+
+    watch = sub.add_parser("watch", help="convert new exports as they appear in the export root")
+    watch.add_argument("input", nargs="?", help="folder to watch; defaults to the configured export root")
+    watch.add_argument("--export-root")
+    watch.add_argument("--interval", type=float, default=5.0, help="seconds between scans")
+    watch.add_argument("--existing", action="store_true", help="also convert exports already present at start")
+    watch.add_argument("--once", action="store_true", help="scan once and exit (for scripts and schedulers)")
+    watch.add_argument("--name-template", help="{name}, {folder}, {version}; no path components")
+    watch.add_argument("--cache-dir", help="prepared-model cache directory")
+    watch.add_argument("--open", action="store_true", help=argparse.SUPPRESS)
+    add_execution_flags(watch)
+    watch.set_defaults(func=_cmd_watch)
 
     config = sub.add_parser("config", help="show or store paths, metadata and conversion defaults")
     config.add_argument("--blender")

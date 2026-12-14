@@ -1,7 +1,7 @@
 [project]
 name = "kkvrm"
-version = "0.2.0"
-description = "Convert a Koikatsu Sunshine KKBP export to VRM 1.0"
+version = "0.3.0"
+description = "Convert Koikatsu, Koikatsu Sunshine and SVS KKBP exports (2026 Export Bundles or 9.x PMX) to VRM 1.0"
 readme = "README.md"
 requires-python = ">=3.10"
 

@@ -6,8 +6,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-IGNORED_FOLDERS = {"pre_light", "pre_dark", "kkvrm_baked", ".git", "__pycache__"}
-SOURCE_SUFFIXES = {".pmx", ".png", ".jpg", ".jpeg", ".dds", ".tga", ".bmp", ".json"}
+# kkbp_cache/ and kkbp_blender_export/ are written by the KKBP 2026 importer into the bundle itself.
+IGNORED_FOLDERS = {"pre_light", "pre_dark", "kkvrm_baked", ".git", "__pycache__", "kkbp_cache", "kkbp_blender_export"}
+SOURCE_SUFFIXES = {".pmx", ".glb", ".png", ".jpg", ".jpeg", ".dds", ".tga", ".bmp", ".json"}
 
 
 def default_root():

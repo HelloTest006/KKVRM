@@ -15,10 +15,34 @@ PROJECT_KEY = "kkvrm_prepared_project"
 SCHEMA_VERSION = 1
 
 
+def kkbp_api(module_name):
+    """KKBP 2026's public API (``kkbp.import_bundle`` and friends), or None for KKBP 9.x and earlier."""
+    if not module_name:
+        return None
+    try:
+        module = importlib.import_module(module_name)
+    except ImportError:
+        return None
+    api = getattr(module, "api", None)
+    return api if api is not None and callable(getattr(api, "import_bundle", None)) else None
+
+
+def kkbp_generation(module_name):
+    return "bundle" if kkbp_api(module_name) is not None else "legacy" if module_name else None
+
+
+# KKBP 2026's hook interface; 2.6 (KKBP 2026.12.13) tags NSFW meshes as their own Part.
+HOOK_API_MAJOR = 2
+NSFW_PART_MINOR = 6
+
+
 def environment(found):
     extensions, issues = {}, []
+    generation = kkbp_generation(found.get("kkbp"))
     for label, name in found.items():
         if not name:
+            if label == "mmd_tools" and generation == "bundle":
+                continue  # KKBP 2026 imports glTF; mmd_tools was only needed for KKBP 9.x PMX imports.
             issues.append(f"missing extension: {label}")
             continue
         module = importlib.import_module(name)
@@ -29,14 +53,28 @@ def environment(found):
                              "version": match.group(1).decode() if match else str(getattr(module, "bl_info", {}).get("version", "unknown")),
                              "manifest_digest": hashlib.sha256(content).hexdigest()}
     capabilities = {}
-    for label, operator in (("kkbp_import", bpy.ops.kkbp.kkbpimport),
-                            ("kkbp_prep", bpy.ops.kkbp.exportprep), ("vrm_export", bpy.ops.export_scene.vrm)):
+    operators = [("vrm_export", lambda: bpy.ops.export_scene.vrm)]
+    if generation == "legacy":
+        operators += [("kkbp_import", lambda: bpy.ops.kkbp.kkbpimport), ("kkbp_prep", lambda: bpy.ops.kkbp.exportprep)]
+    for label, operator in operators:
         try:
-            operator.get_rna_type()
+            operator().get_rna_type()
             capabilities[label] = True
         except (RuntimeError, AttributeError, KeyError):
             capabilities[label] = False
             issues.append(f"missing API: {label}")
+    hook_api = None
+    if generation == "bundle":
+        api = kkbp_api(found["kkbp"])
+        hook_api = str(getattr(api, "HOOK_API_VERSION", ""))
+        capabilities["kkbp_import_bundle"] = True
+        try:
+            major, minor = (int(part) for part in hook_api.split(".")[:2])
+        except ValueError:
+            major, minor = None, None
+        capabilities["kkbp_nsfw_part"] = major == HOOK_API_MAJOR and minor >= NSFW_PART_MINOR
+        if major != HOOK_API_MAJOR:
+            issues.append(f"unsupported KKBP hook interface {hook_api or 'unknown'}; KKVRM needs {HOOK_API_MAJOR}.x")
     data = bpy.data.armatures.new("kkvrm_api_check")
     try:
         extension = getattr(data, "vrm_addon_extension", None)
@@ -47,13 +85,15 @@ def environment(found):
                 issues.append(f"missing API: {capability}")
     finally:
         bpy.data.armatures.remove(data)
-    scene = getattr(bpy.context.scene, "kkbp", None)
-    for property_name in ("import_dir", "use_rigify", "prep_dropdown", "simp_dropdown"):
-        key = f"kkbp_{property_name}"
-        capabilities[key] = bool(scene and hasattr(scene, property_name))
-        if not capabilities[key]:
-            issues.append(f"missing KKBP property: {property_name}")
+    if generation == "legacy":
+        scene = getattr(bpy.context.scene, "kkbp", None)
+        for property_name in ("import_dir", "use_rigify", "prep_dropdown", "simp_dropdown"):
+            key = f"kkbp_{property_name}"
+            capabilities[key] = bool(scene and hasattr(scene, property_name))
+            if not capabilities[key]:
+                issues.append(f"missing KKBP property: {property_name}")
     return {"blender_version": bpy.app.version_string, "blender": bpy.app.binary_path,
+            "kkbp_generation": generation, "kkbp_hook_api": hook_api,
             "extensions": extensions, "capabilities": capabilities, "issues": issues}
 
 
