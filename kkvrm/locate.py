@@ -1,13 +1,28 @@
 import hashlib
 from pathlib import Path
 
+from . import bundle
 from .card import CardError, identify_path
+
+
+def export_format(path):
+    """``bundle`` (KKBP 2026 Export Bundle), ``pmx`` (KKBP 9.x and earlier), or None."""
+    path = Path(path)
+    if not path.is_dir():
+        return None
+    if bundle.is_bundle(path):
+        return "bundle"
+    if any(path.glob("*.pmx")) or any(path.glob("KK_*.json")) or any(path.glob("*MaterialData*.json")):
+        return "pmx"
+    return None
 
 
 def is_export_dir(path):
     path = Path(path)
     if not path.is_dir():
         return False
+    if bundle.is_bundle(path):
+        return True
     if any(path.glob("*.pmx")):
         return True
     if any(path.glob("KK_*.json")) or any(path.glob("*MaterialData*.json")):
@@ -24,6 +39,10 @@ def list_exports(path):
 
 
 def character_name(folder):
+    if bundle.is_bundle(folder):
+        name = bundle.character_name(folder)
+        if name:
+            return name
     stem = Path(folder).name
     if "_" in stem:
         prefix, rest = stem.split("_", 1)
@@ -84,6 +103,9 @@ def _png_matches(folder, card):
 
 def find_card(folder):
     folder = Path(folder)
+    if bundle.is_bundle(folder) and (folder / "card.png").is_file():
+        # The manifest names it as the card, including Summer Vacation Scramble cards KKVRM cannot parse.
+        return folder / "card.png"
     pngs = [path for path in folder.glob("*.png") if path.is_file()]
     pngs.sort(key=lambda path: path.stat().st_mtime, reverse=True)
     for png in pngs:
@@ -134,9 +156,12 @@ def resolve_input(source, export_root=None):
             raise CardError(f"not a Koikatsu card and no KKBP export folder: {source}")
         if card is not None:
             raise FileNotFoundError(
-                "KKBP export folder not found. Export the card from Koikatsu Sunshine "
-                "with KKBP Exporter, then pass that Export_PMX folder or the card png inside it."
+                "KKBP export folder not found. Export the card from the game's character maker "
+                "with KKBP, then pass that export folder (KKBP Exports/... or Export_PMX/...) or the card png inside it."
             )
+        if bundle.is_unfinished_bundle(source if source.is_dir() else source.parent):
+            raise FileNotFoundError(f"KKBP export is unfinished (no manifest.json yet): {source}. "
+                                    "Wait for the exporter to finish, or export again.")
         raise FileNotFoundError(f"not a KKBP export folder: {source}")
     if card is None:
         card = find_card(folder)
@@ -146,3 +171,16 @@ def resolve_input(source, export_root=None):
         except CardError:
             game = None
     return Path(folder).resolve(), card, game
+
+
+def latest_export(root):
+    """The most recently exported folder under ``root`` (a bundle's manifest time, else folder time)."""
+    exports = list_exports(root) if not is_export_dir(root) else [Path(root)]
+    if not exports:
+        raise FileNotFoundError(f"no KKBP exports found in {root}")
+
+    def stamp(folder):
+        manifest = folder / bundle.MANIFEST
+        return (manifest if manifest.is_file() else folder).stat().st_mtime
+
+    return max(exports, key=stamp)

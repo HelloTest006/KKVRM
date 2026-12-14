@@ -5,17 +5,46 @@ import math
 import bpy
 from mathutils import Euler, Matrix, Vector
 
+from . import bundle as bundle_format
 from .physics import CATEGORIES, plan_physics
 from .physics_sources import renderer_category, string_list, vector
-from .shaders import is_eye_card, is_skin
+from .shaders import classify_material
+
+# KKBP 2026 tags: the bundle Id on a material, and on Export Prep's plain material the Ids it replaces.
+MATERIAL_ID = "kkbp_id"
+ATLAS_OF = "kkbp_atlas_of"
 
 
-def bone_records(armature):
+def material_info(material, sources):
+    """The KKBP 2026 bundle entry for a Blender material, or None for legacy imports."""
+    table = (sources or {}).get("materials") or {}
+    if material is None or not table:
+        return None
+    ids = str(material.get(ATLAS_OF) or material.get(MATERIAL_ID) or "").splitlines()
+    for key in ids + [material.name, material.name.removesuffix(" Simple")]:
+        if key in table:
+            return table[key]
+    by_name = [item for item in table.values() if item["name"] in (material.name, material.name.removesuffix(" Simple"))]
+    return by_name[0] if len(by_name) == 1 else None
+
+
+def material_kind(material, sources):
+    if material is None:
+        return None
+    info = material_info(material, sources)
+    return classify_material(material.name, info.get("role") if info else None, known=info is not None)
+
+
+def bone_records(armature, sources=None):
+    renamed = {}
+    for original, name in bundle_format.exported_names((sources or {}).get("skeleton") or []).items():
+        renamed.setdefault(name, []).append(original)
     records = []
     for bone in armature.data.bones:
         pose = armature.pose.bones.get(bone.name)
         mmd = getattr(pose, "mmd_bone", None)
-        aliases = [getattr(mmd, "name_j", ""), getattr(mmd, "name_e", "")]
+        # KKBP 2026 renames role bones; their bundle Ids stay usable in configs and source data.
+        aliases = [getattr(mmd, "name_j", ""), getattr(mmd, "name_e", "")] + renamed.get(bone.name, [])
         records.append({"name": bone.name, "parent": bone.parent.name if bone.parent else None,
                         "aliases": [name for name in aliases if name],
                         "head": list(bone.head_local), "tail": list(bone.tail_local)})
@@ -43,9 +72,10 @@ def _material_kinds(material, sources):
         return set()
     name = material.name
     original = material.get("id")
-    if is_skin(name) or is_eye_card(name):
+    kind = material_kind(material, sources)
+    if kind in ("skin", "eye"):
         return {"bust"}
-    if "hair" in name.lower():
+    if kind == "hair":
         return {"hair", "accessory"}
     matched = set()
     for renderer in sources.get("renderers", []):
@@ -60,7 +90,7 @@ def _material_kinds(material, sources):
 
 
 def inventory(armature, meshes, sources):
-    records = bone_records(armature)
+    records = bone_records(armature, sources)
     resolve = _resolver(records)
     weights = {kind: set() for kind in CATEGORIES}
     body_points = []
@@ -75,7 +105,7 @@ def inventory(armature, meshes, sources):
             if key not in material_kinds:
                 material_kinds[key] = _material_kinds(material, sources)
             kinds = material_kinds[key]
-            if material and is_skin(material.name):
+            if material and material_kind(material, sources) == "skin":
                 skin_vertices.update(polygon.vertices)
             for kind in kinds:
                 vertices_by_kind[kind].update(polygon.vertices)
@@ -261,6 +291,74 @@ def _source_colliders(armature, records, sources, scale_factor, height, outfit, 
     return specs
 
 
+def _fit_skeleton(armature, rest, renamed=None):
+    """Scale and offset taking KKBP's glTF rest positions onto the armature, from bones both keep."""
+    renamed = renamed or {}
+    pairs = []
+    for name, (position, _rotation) in rest.items():
+        if renamed.get(name) == "Hips":
+            continue  # Export Prep moves Hips onto the pelvis
+        bone = armature.data.bones.get(renamed.get(name, name))
+        if bone is not None:
+            pairs.append((Vector(bundle_format.gltf_to_blender(position)), bone.head_local.copy()))
+    if len(pairs) < 3:
+        raise ValueError("too few shared bones to place source colliders")
+    source_mean = sum((a for a, _b in pairs), Vector()) / len(pairs)
+    target_mean = sum((b for _a, b in pairs), Vector()) / len(pairs)
+    spread = sum(((a - source_mean).length_squared for a, _b in pairs))
+    if spread < 1e-10:
+        raise ValueError("degenerate skeleton")
+    factor = math.sqrt(sum(((b - target_mean).length_squared for _a, b in pairs)) / spread)
+    offset = target_mean - source_mean * factor
+    error = max((a * factor + offset - b).length for a, b in pairs)
+    return factor, offset, error
+
+
+def _bundle_colliders(armature, records, sources, height, outfit, warnings):
+    """KKBP 2026 ``physics.json`` colliders, placed by the skeleton's rest poses (glTF space)."""
+    resolve = _resolver(records)
+    skeleton = sources.get("skeleton") or []
+    parents = {record["name"]: record["parent"] for record in skeleton}
+    rest = bundle_format.world_rest(skeleton)
+    renamed = bundle_format.exported_names(skeleton)
+    try:
+        factor, offset, error = _fit_skeleton(armature, rest, renamed)
+    except ValueError as exc:
+        warnings.append(f"source colliders skipped: {exc}")
+        return []
+    # Most bones in a capture match their rest pose; a larger spread means the rig was changed.
+    if error > max(0.02, height * 0.02):
+        warnings.append(f"source colliders skipped: imported rig differs from skeleton.json by {error:.3f} m")
+        return []
+    specs = []
+    for raw in sources.get("colliders", []):
+        name = raw["name"]
+        if outfit is not None and raw.get("outfit") not in (None, outfit):
+            continue
+        try:
+            start, end, radius = bundle_format.collider_segment(raw, rest)
+            target = None
+            for candidate in _ancestors(raw.get("bone"), parents):
+                target = resolve(candidate) or resolve(renamed.get(candidate, ""))
+                if target:
+                    break
+            if not target:
+                raise ValueError("target bone missing after Export Prep")
+            radius *= factor
+            if radius <= 0 or radius > height * 0.3:
+                raise ValueError("collider exceeds model dimensions")
+            inverse = armature.data.bones[target].matrix_local.inverted()
+            head = Vector(bundle_format.gltf_to_blender(start)) * factor + offset
+            tail = Vector(bundle_format.gltf_to_blender(end)) * factor + offset
+            capsule = (tail - head).length > 1e-6
+            specs.append({"name": name, "bone": target, "shape": "Capsule" if capsule else "Sphere",
+                          "offset": list(inverse @ head), "tail": list(inverse @ tail), "radius": radius,
+                          "source": "physics.json", "categories": list(CATEGORIES)})
+        except (ValueError, TypeError, KeyError) as exc:
+            warnings.append(f"collider {name} skipped: {exc}")
+    return specs
+
+
 def apply_physics(armature, meshes, config, sources, humanoid, scale_factor=1.0, height=1.6, outfit=None):
     records, weights, body_points = inventory(armature, meshes, sources)
     plan = plan_physics(records, config, sources, humanoid=humanoid, weighted=weights, outfit=outfit)
@@ -276,7 +374,8 @@ def apply_physics(armature, meshes, config, sources, humanoid, scale_factor=1.0,
     _add_endpoints(armature, plan, records, sources, scale_factor, height)
     mode = plan["config"]["colliders"]
     specs = _auto_colliders(armature, humanoid, body_points, height) if mode == "auto" else \
-        _source_colliders(armature, records, sources, scale_factor, height, outfit, plan["warnings"]) if mode == "source" else []
+        (_bundle_colliders(armature, records, sources, height, outfit, plan["warnings"]) if sources.get("format") == "bundle"
+         else _source_colliders(armature, records, sources, scale_factor, height, outfit, plan["warnings"])) if mode == "source" else []
     selected_specs, groups = {}, {}
     for chain in plan["chains"]:
         kind = chain["category"]

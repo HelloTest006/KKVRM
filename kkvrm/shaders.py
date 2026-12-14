@@ -23,6 +23,22 @@ def is_skin(name):
     return any(token in lowered for token in SKIN_TOKENS) and not is_eye_card(name)
 
 
+def classify_material(name, role=None, known=False):
+    """``skin``, ``eye``, ``hair`` or None (clothes). ``known`` means a KKBP 2026 Material Role was read,
+    so None is authoritative; otherwise fall back to legacy name heuristics."""
+    if known:
+        from .bundle import material_kind
+
+        return material_kind(role)
+    if is_eye_card(name):
+        return "eye"
+    if is_skin(name):
+        return "skin"
+    if "hair" in (name or "").lower():
+        return "hair"
+    return None
+
+
 def bust_clothing(name):
     lowered = (name or "").lower()
     return not lowered.startswith(BUST_LIFT_SKIP)
